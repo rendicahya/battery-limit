@@ -75,16 +75,10 @@ pub fn enable_for(exe: &std::path::Path) {
     }
 }
 
-/// Aktif: pakai exe hasil instalasi kalau ada, kalau tidak pakai exe yang sedang jalan.
+/// Aktif: daftarkan exe yang sedang jalan (hasil /install, Scoop, atau portable).
 pub fn set(enabled: bool) {
     if enabled {
-        let installed = installed_exe();
-        let exe = if installed.exists() {
-            installed
-        } else {
-            std::env::current_exe().unwrap_or_default()
-        };
-        enable_for(&exe);
+        enable_for(&std::env::current_exe().unwrap_or_default());
     } else {
         unsafe {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide(NAME).as_ptr());

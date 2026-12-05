@@ -28,8 +28,8 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -45,19 +45,25 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 const TIMER_BATTERY: usize = 1; // jendela pengaturan: perbarui info baterai
 const TIMER_REAPPLY: usize = 2; // jendela tray: terapkan ulang batas beberapa detik setelah event power
+// Jendela tray: tiap 60 detik terapkan ulang batas (aplikasi lain seperti MyASUS bisa
+// menimpanya, dan firmware tidak bisa dibaca balik)
+const TIMER_PERIODIC: usize = 3;
 
 // Tidak diekspor windows-sys 0.59 di modul yang kita pakai
 const SS_LEFT: u32 = 0;
+const BCM_SETSHIELD: u32 = 0x160C;
 
-const PRESETS: [u32; 5] = [60, 70, 80, 90, 100];
+const PRESETS: [u32; 7] = [50, 60, 70, 80, 90, 95, 100];
 
 // ID kontrol jendela pengaturan
 const ID_TITLE: i32 = 10;
 const ID_VALUE: i32 = 11;
-const ID_PRESET: i32 = 100; // + persen (tombol 60%..100%)
+const ID_PRESET: i32 = 100; // + persen (tombol 50%..100%)
 const ID_STARTUP: i32 = 17;
 const ID_BATTERY: i32 = 18;
 const ID_STATUS: i32 = 19;
+const ID_MYASUS: i32 = 20; // peringatan jika batas MyASUS berbeda
+const ID_SYNC: i32 = 21; // tombol "Set MyASUS to N%"
 
 // ID menu tray
 const MENU_PRESET: usize = 100; // + persen
@@ -125,6 +131,25 @@ fn main() {
         };
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
+    // Dijalankan dengan hak admin oleh tombol "Set MyASUS to N%" di jendela pengaturan
+    if mode == "/set-myasus" {
+        let arg = args.get(1).and_then(|s| s.parse::<u32>().ok()).filter(|v| (20..=100).contains(v));
+        let result = match arg {
+            Some(v) => asus::set_myasus_limit(v),
+            None => Err("Invalid limit".into()),
+        };
+        if let Err(e) = result {
+            unsafe {
+                MessageBoxW(
+                    null_mut(),
+                    wide(&format!("Could not update MyASUS:\n{e}")).as_ptr(),
+                    wide("Battery Limit").as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+        std::process::exit(0);
+    }
     if install::handle(&mode) {
         return;
     }
@@ -176,6 +201,7 @@ fn main() {
 
         tray_add(tray);
         apply_saved();
+        SetTimer(tray, TIMER_PERIODIC, 60_000, None);
 
         if mode != "/tray" {
             show_settings();
@@ -237,7 +263,7 @@ unsafe fn tray_add(hwnd: HWND) {
 unsafe fn make_icon() {
     let size = GetSystemMetrics(SM_CXSMICON);
     let limit = config::load();
-    let tray_icon = icon::draw(limit, size, &icon::tray_style(limit, icon::taskbar_is_light()));
+    let tray_icon = icon::draw_tray(limit, size, icon::taskbar_is_light());
     let win_icon = icon::draw(limit, size, &icon::solid_style());
     let (old, old_win) = app(|a| (a.icon.replace(tray_icon), a.win_icon.replace(win_icon)));
     let s = app(|a| a.settings.get());
@@ -299,7 +325,6 @@ unsafe fn ac_status() -> u8 {
     }
     ps.ACLineStatus
 }
-
 /// Terapkan batas dari menu tray atau jendela pengaturan, lalu sinkronkan UI.
 unsafe fn set_limit(v: u32) -> Result<(), String> {
     asus::apply(v)?;
@@ -308,6 +333,7 @@ unsafe fn set_limit(v: u32) -> Result<(), String> {
     if !s.is_null() {
         set_text(GetDlgItem(s, ID_VALUE), &format!("{v}%"));
         mark_active(s);
+        refresh_myasus(s);
     }
     Ok(())
 }
@@ -362,7 +388,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         WM_TRAY => {
             match (lp as u32) & 0xFFFF {
-                WM_LBUTTONUP => show_settings(),
+                WM_LBUTTONDBLCLK => show_settings(),
                 WM_RBUTTONUP => show_menu(hwnd),
                 _ => {}
             }
@@ -391,6 +417,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp == TIMER_REAPPLY => {
             KillTimer(hwnd, TIMER_REAPPLY);
             apply_saved();
+            return 0;
+        }
+        WM_TIMER if wp == TIMER_PERIODIC => {
+            // Diam saat gagal: error sudah dilaporkan saat start/event, jangan spam notifikasi
+            let _ = asus::set_limit(config::load());
             return 0;
         }
         WM_SETTINGCHANGE => {
@@ -478,6 +509,9 @@ unsafe fn create_controls(hwnd: HWND) {
 
     mk("STATIC", "", SS_LEFT, ID_BATTERY);
     mk("STATIC", "", SS_LEFT, ID_STATUS);
+    mk("STATIC", "", SS_LEFT, ID_MYASUS);
+    let sync = mk("BUTTON", "", BS_PUSHBUTTON as u32 | WS_TABSTOP, ID_SYNC);
+    SendMessageW(sync, BCM_SETSHIELD, 0, 1); // ikon perisai UAC: butuh hak admin
 
     app(|a| a.status.set(Status::None));
     update_battery(hwnd);
@@ -503,17 +537,23 @@ unsafe fn layout(hwnd: HWND) {
     let bold = make_font(9.5, true, dpi);
     let olds = app(|a| [a.font.replace(font), a.font_big.replace(big), a.font_bold.replace(bold)]);
 
+    // Lebar konten mengikuti jumlah tombol preset (satu baris)
+    const BTN_W: i32 = 56;
+    const BTN_STEP: i32 = 60;
+    let content_w = PRESETS.len() as i32 * BTN_STEP - (BTN_STEP - BTN_W);
+
     // (id, x, y, w, h) dalam satuan 96-DPI
     let mut items = vec![
-        (ID_TITLE, 16, 12, 310, 20),
-        (ID_VALUE, 16, 32, 310, 46),
-        (ID_STARTUP, 16, 128, 310, 22),
-        (ID_BATTERY, 16, 160, 310, 20),
-        (ID_STATUS, 16, 182, 310, 38),
+        (ID_TITLE, 16, 12, content_w, 20),
+        (ID_VALUE, 16, 32, content_w, 46),
+        (ID_STARTUP, 16, 128, content_w, 22),
+        (ID_BATTERY, 16, 160, content_w, 20),
+        (ID_STATUS, 16, 182, content_w, 38),
+        (ID_MYASUS, 16, 222, content_w - 160, 38),
+        (ID_SYNC, 16 + content_w - 150, 226, 150, 30),
     ];
-    // Lima tombol preset dalam satu baris
     for (i, p) in PRESETS.iter().enumerate() {
-        items.push((ID_PRESET + *p as i32, 16 + i as i32 * 63, 86, 58, 30));
+        items.push((ID_PRESET + *p as i32, 16 + i as i32 * BTN_STEP, 86, BTN_W, 30));
     }
     for (id, x, y, w, h) in items {
         let c = GetDlgItem(hwnd, id);
@@ -522,7 +562,10 @@ unsafe fn layout(hwnd: HWND) {
         SetWindowPos(c, null_mut(), sc(x), sc(y), sc(w), sc(h), SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    let mut rc = RECT { left: 0, top: 0, right: sc(342), bottom: sc(224) };
+    // Peringatan MyASUS memperpanjang jendela hanya saat tampil
+    let warn = update_myasus(hwnd);
+    let height = if warn { 266 } else { 224 };
+    let mut rc = RECT { left: 0, top: 0, right: sc(content_w + 32), bottom: sc(height) };
     AdjustWindowRectExForDpi(&mut rc, SETTINGS_STYLE, 0, SETTINGS_EXSTYLE, dpi);
     SetWindowPos(
         hwnd,
@@ -584,6 +627,60 @@ unsafe fn update_battery(hwnd: HWND) {
     set_text(GetDlgItem(hwnd, ID_BATTERY), &format!("Battery: {pct} ({plug})"));
 }
 
+/// Isi/tampilkan peringatan jika batas MyASUS berbeda. Mengembalikan true jika tampil.
+unsafe fn update_myasus(hwnd: HWND) -> bool {
+    let ours = config::load();
+    let label = GetDlgItem(hwnd, ID_MYASUS);
+    let button = GetDlgItem(hwnd, ID_SYNC);
+    match asus::myasus_limit().filter(|&m| m != ours) {
+        Some(m) => {
+            set_text(
+                label,
+                &format!("Warning: MyASUS is set to {m}% and may override this limit."),
+            );
+            set_text(button, &format!("Set MyASUS to {ours}%"));
+            ShowWindow(label, SW_SHOW);
+            ShowWindow(button, SW_SHOW);
+            true
+        }
+        None => {
+            ShowWindow(label, SW_HIDE);
+            ShowWindow(button, SW_HIDE);
+            false
+        }
+    }
+}
+
+/// Jalankan ulang exe ini dengan hak admin (prompt UAC) untuk menyamakan batas MyASUS.
+/// Tidak menunggu: timer jendela akan menyembunyikan peringatan setelah registry berubah.
+unsafe fn sync_myasus(hwnd: HWND) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let params = format!("/set-myasus {}", config::load());
+    let r = ShellExecuteW(
+        hwnd,
+        wide("runas").as_ptr(),
+        wide(&exe.to_string_lossy()).as_ptr(),
+        wide(&params).as_ptr(),
+        null(),
+        SW_HIDE,
+    ) as isize;
+    if r <= 32 && r != 5 {
+        // 5 = ditolak (mis. prompt UAC dibatalkan): tidak perlu pesan
+        let status = GetDlgItem(hwnd, ID_STATUS);
+        app(|a| a.status.set(Status::Err));
+        set_text(status, &format!("Could not start the MyASUS update (error {r})."));
+        InvalidateRect(status, null(), 1);
+    }
+}
+
+/// Perbarui peringatan MyASUS; susun ulang jendela jika peringatan muncul/hilang.
+unsafe fn refresh_myasus(hwnd: HWND) {
+    let was = IsWindowVisible(GetDlgItem(hwnd, ID_MYASUS)) != 0;
+    if update_myasus(hwnd) != was {
+        layout(hwnd);
+    }
+}
+
 unsafe fn apply_from_settings(hwnd: HWND, v: u32) {
     let status = GetDlgItem(hwnd, ID_STATUS);
     match set_limit(v) {
@@ -610,6 +707,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let code = ((wp >> 16) & 0xFFFF) as u32;
             if id > ID_PRESET && id <= ID_PRESET + 100 {
                 apply_from_settings(hwnd, (id - ID_PRESET) as u32);
+            } else if id == ID_SYNC && code == BN_CLICKED {
+                sync_myasus(hwnd);
             } else if id == IDCANCEL {
                 DestroyWindow(hwnd); // Esc
             } else if id == ID_STARTUP && code == BN_CLICKED {
@@ -624,6 +723,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let gray = rgb(105, 105, 105);
             let color = match id {
                 ID_BATTERY => gray,
+                ID_MYASUS => rgb(196, 98, 0), // oranye tua
                 ID_STATUS => match app(|a| a.status.get()) {
                     Status::Ok => rgb(46, 139, 87),
                     Status::Err => rgb(178, 34, 34),
@@ -638,6 +738,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_TIMER => {
             if wp == TIMER_BATTERY {
                 update_battery(hwnd);
+                refresh_myasus(hwnd); // setelan MyASUS bisa diubah saat jendela terbuka
             }
             return 0;
         }

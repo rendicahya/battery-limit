@@ -47,3 +47,4 @@ pub fn battery(limit: u32, s: i32, st: &Style) -> Vec<u32> {
 
     px
 }
+
